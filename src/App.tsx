@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Mic, FileAudio, Link, Cloud, Upload, X, Copy, Download, Check, Loader2 } from 'lucide-react'
+import { useState, useRef, useEffect } from 'react'
+import { Mic, MicOff, FileAudio, Link, Cloud, Upload, X, Copy, Download, Check, Loader2, Trash2 } from 'lucide-react'
 
 // 类型定义
 type UploadMode = 'record' | 'local' | 'link' | 'cloud' | null
@@ -10,6 +10,23 @@ interface TranscriptionResult {
   text: string
   duration: number
   timestamp: Date
+}
+
+// Web Speech API 类型声明
+interface SpeechRecognitionEvent extends Event {
+  results: SpeechRecognitionResultList
+  resultIndex: number
+}
+
+interface SpeechRecognitionErrorEvent extends Event {
+  error: string
+}
+
+declare global {
+  interface Window {
+    SpeechRecognition: any
+    webkitSpeechRecognition: any
+  }
 }
 
 function App() {
@@ -23,91 +40,158 @@ function App() {
   const [dragOver, setDragOver] = useState(false)
   const [currentResult, setCurrentResult] = useState<TranscriptionResult | null>(null)
   const [copied, setCopied] = useState(false)
+  
+  // 语音识别相关状态
+  const [isListening, setIsListening] = useState(false)
+  const [transcript, setTranscript] = useState('')
+  const [interimTranscript, setInterimTranscript] = useState('')
+  const [recognitionError, setRecognitionError] = useState('')
+  const [recognitionSupported, setRecognitionSupported] = useState(true)
 
-  // 录音相关
-  let mediaRecorder: MediaRecorder | null = null
-  let audioChunks: Blob[] = []
+  const recognitionRef = useRef<any>(null)
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  const startRecording = async () => {
+  // 检查浏览器是否支持语音识别
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRecognition) {
+      setRecognitionSupported(false)
+    }
+    return () => {
+      if (recognitionRef.current) {
+        recognitionRef.current.stop()
+      }
+      if (timerRef.current) {
+        clearInterval(timerRef.current)
+      }
+    }
+  }, [])
+
+  // 启动语音识别（实时转写）
+  const startSpeechRecognition = () => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition
+    
+    if (!SpeechRecognition) {
+      setRecognitionError('您的浏览器不支持语音识别功能')
+      return
+    }
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      mediaRecorder = new MediaRecorder(stream)
-      audioChunks = []
+      recognitionRef.current = new SpeechRecognition()
+      recognitionRef.current.continuous = true
+      recognitionRef.current.interimResults = true
+      recognitionRef.current.lang = 'zh-CN'
 
-      mediaRecorder.ondataavailable = (event) => {
-        audioChunks.push(event.data)
+      recognitionRef.current.onstart = () => {
+        setIsListening(true)
+        setIsRecording(true)
+        setRecognitionError('')
+        timerRef.current = setInterval(() => {
+          setRecordingTime(prev => prev + 1)
+        }, 1000)
       }
 
-      mediaRecorder.onstop = async () => {
-        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' })
-        await processAudio(audioBlob, '录音文件')
-        stream.getTracks().forEach(track => track.stop())
+      recognitionRef.current.onresult = (event: SpeechRecognitionEvent) => {
+        let interim = ''
+        let final = ''
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i]
+          const text = result[0].transcript
+          if (result.isFinal) {
+            final += text
+          } else {
+            interim += text
+          }
+        }
+
+        if (final) {
+          setTranscript(prev => prev + final + ' ')
+        }
+        setInterimTranscript(interim)
       }
 
-      mediaRecorder.start()
-      setIsRecording(true)
-      
-      // 计时器
-      const timer = setInterval(() => {
-        setRecordingTime(prev => prev + 1)
-      }, 1000)
+      recognitionRef.current.onerror = (event: SpeechRecognitionErrorEvent) => {
+        console.error('语音识别错误:', event.error)
+        setRecognitionError(event.error)
+        stopSpeechRecognition()
+      }
 
-      // 保存timer引用以便停止
-      ;(window as any).recordingTimer = timer
+      recognitionRef.current.onend = () => {
+        setIsListening(false)
+        setIsRecording(false)
+        if (timerRef.current) {
+          clearInterval(timerRef.current)
+        }
+      }
+
+      recognitionRef.current.start()
     } catch (error) {
-      console.error('录音失败:', error)
-      alert('无法访问麦克风，请检查权限设置')
+      console.error('启动语音识别失败:', error)
+      setRecognitionError('启动语音识别失败')
     }
   }
 
-  const stopRecording = () => {
-    if (mediaRecorder && isRecording) {
-      mediaRecorder.stop()
-      setIsRecording(false)
-      clearInterval((window as any).recordingTimer)
-      setRecordingTime(0)
+  // 停止语音识别
+  const stopSpeechRecognition = () => {
+    if (recognitionRef.current) {
+      recognitionRef.current.stop()
+      recognitionRef.current = null
     }
+    setIsListening(false)
+    setIsRecording(false)
+    if (timerRef.current) {
+      clearInterval(timerRef.current)
+    }
+  }
+
+  // 完成转写（保存结果）
+  const finishTranscription = () => {
+    const finalText = transcript.trim()
+    if (!finalText) {
+      setRecognitionError('没有识别到内容')
+      return
+    }
+
+    const result: TranscriptionResult = {
+      id: Date.now().toString(),
+      fileName: `语音转写_${new Date().toLocaleString('zh-CN')}`,
+      text: finalText,
+      duration: recordingTime,
+      timestamp: new Date()
+    }
+
+    setCurrentResult(result)
+    setTranscript('')
+    setInterimTranscript('')
+    setRecordingTime(0)
+    setMode(null)
+    setIsListening(false)
+    setIsRecording(false)
+  }
+
+  // 清空转写内容
+  const clearTranscript = () => {
+    setTranscript('')
+    setInterimTranscript('')
+    setRecordingTime(0)
   }
 
   // 处理音频文件
   const processAudio = async (_file: Blob | File, fileName: string) => {
     setIsProcessing(true)
     
-    // 模拟识别过程（实际需要调用后端API）
     setTimeout(() => {
       const mockResult: TranscriptionResult = {
         id: Date.now().toString(),
         fileName: fileName,
-        text: generateMockTranscript(fileName),
+        text: `这是"${fileName}"的转写结果。\n\n当前使用的是模拟数据。\n\n如需接入真实语音识别服务，请配置：\n- 讯飞语音识别\n- 阿里云录音识别\n- OpenAI Whisper API\n\n支持的功能：\n- 实时语音转文字\n- 音频文件转写\n- 多种语言识别`,
         duration: recordingTime || 30,
         timestamp: new Date()
       }
       setCurrentResult(mockResult)
       setIsProcessing(false)
     }, 2000)
-  }
-
-  // 生成模拟转写结果
-  const generateMockTranscript = (fileName: string): string => {
-    return `这是"${fileName}"的转写结果。
-
-本应用目前处于演示模式，使用模拟数据进行展示。
-
-在实际使用中，这里将显示从音频/视频中识别的文字内容。
-
-支持的场景包括：
-- 会议录音转写
-- 访谈内容整理
-- 视频字幕提取
-- 音频文件转文字
-
-如需接入真实语音识别服务，请配置后端API。
-
-当前支持的上传方式：
-1. 🎙️ 录音上传 - 直接录音
-2. 📁 本地上传 - 选择文件
-3. 🔗 链接识别 - 输入URL
-4. ☁️ 网盘上传 - 导入云端文件`
   }
 
   // 文件上传处理
@@ -149,7 +233,6 @@ function App() {
     setIsLinkValidating(true)
     setLinkError('')
 
-    // 模拟链接验证
     setTimeout(() => {
       const fileName = linkUrl.split('/').pop() || '链接文件'
       processAudio(new Blob([]), fileName)
@@ -206,8 +289,24 @@ function App() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 py-8">
+        {/* 语音识别状态提示 */}
+        {!recognitionSupported && (
+          <div className="mb-4 p-4 bg-amber-500/20 border border-amber-500/50 rounded-xl">
+            <p className="text-amber-400 text-sm">
+              ⚠️ 您的浏览器不支持 Web Speech API，建议使用 Chrome 浏览器以获得最佳体验
+            </p>
+          </div>
+        )}
+
+        {/* 错误提示 */}
+        {(recognitionError || linkError) && (
+          <div className="mb-4 p-4 bg-red-500/20 border border-red-500/50 rounded-xl">
+            <p className="text-red-400 text-sm">{recognitionError || linkError}</p>
+          </div>
+        )}
+
         {/* 上传方式选择 */}
-        {!currentResult && (
+        {!currentResult && mode !== 'record' && (
           <div className="mb-8">
             <h2 className="text-lg font-semibold text-white mb-4">选择上传方式</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -271,49 +370,77 @@ function App() {
           </div>
         )}
 
-        {/* 录音模式 */}
+        {/* 录音/语音识别模式 */}
         {mode === 'record' && !isProcessing && (
           <div className="bg-slate-800/50 border border-slate-700/50 rounded-2xl p-8">
             <div className="text-center">
+              {/* 语音识别状态 */}
+              {isListening && (
+                <div className="mb-6">
+                  <div className="bg-slate-900/50 rounded-xl p-4 min-h-[120px] text-left">
+                    <p className="text-slate-300 whitespace-pre-wrap">{transcript}</p>
+                    <p className="text-slate-500 whitespace-pre-wrap">{interimTranscript}</p>
+                  </div>
+                  <p className="text-green-400 text-sm mt-2">🎤 正在聆听...</p>
+                </div>
+              )}
+
               <div className={`w-24 h-24 mx-auto mb-6 rounded-full flex items-center justify-center transition-all ${
                 isRecording 
                   ? 'bg-red-500 animate-pulse-glow' 
                   : 'bg-gradient-to-br from-primary to-secondary'
               }`}>
-                <Mic className={`w-10 h-10 text-white ${isRecording ? 'animate-pulse' : ''}`} />
+                {isListening ? (
+                  <MicOff className="w-10 h-10 text-white animate-pulse" />
+                ) : (
+                  <Mic className="w-10 h-10 text-white" />
+                )}
               </div>
               
               <p className="text-2xl font-mono text-white mb-4">
                 {formatTime(recordingTime)}
               </p>
 
-              {isRecording ? (
-                <div className="flex items-center justify-center gap-4 mb-6">
-                  <div className="audio-wave flex items-end gap-1 h-8">
-                    <div className="bar w-1 bg-red-500 rounded-full"></div>
-                    <div className="bar w-1 bg-red-500 rounded-full"></div>
-                    <div className="bar w-1 bg-red-500 rounded-full"></div>
-                    <div className="bar w-1 bg-red-500 rounded-full"></div>
-                    <div className="bar w-1 bg-red-500 rounded-full"></div>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-slate-400 mb-6">点击按钮开始录音</p>
-              )}
+              <p className="text-slate-400 mb-6">
+                {isListening ? '正在实时识别语音...' : '点击开始语音识别'}
+              </p>
 
-              <div className="flex items-center justify-center gap-4">
+              <div className="flex items-center justify-center gap-4 flex-wrap">
+                {!isListening ? (
+                  <button
+                    onClick={startSpeechRecognition}
+                    className="px-8 py-3 bg-gradient-to-r from-primary to-secondary text-white rounded-full font-medium hover:opacity-90 transition-all"
+                  >
+                    开始语音识别
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      onClick={finishTranscription}
+                      className="px-8 py-3 bg-green-500 text-white rounded-full font-medium hover:bg-green-600 transition-all"
+                    >
+                      完成转写
+                    </button>
+                    <button
+                      onClick={stopSpeechRecognition}
+                      className="px-8 py-3 bg-red-500 text-white rounded-full font-medium hover:bg-red-600 transition-all"
+                    >
+                      停止
+                    </button>
+                  </>
+                )}
                 <button
-                  onClick={isRecording ? stopRecording : startRecording}
-                  className={`px-8 py-3 rounded-full font-medium transition-all ${
-                    isRecording
-                      ? 'bg-red-500 hover:bg-red-600 text-white'
-                      : 'bg-gradient-to-r from-primary to-secondary hover:opacity-90 text-white'
-                  }`}
+                  onClick={clearTranscript}
+                  className="px-6 py-3 rounded-full border border-slate-600 text-slate-300 hover:bg-slate-700/50 transition-all"
                 >
-                  {isRecording ? '停止录音' : '开始录音'}
+                  <Trash2 className="w-5 h-5" />
                 </button>
                 <button
-                  onClick={() => setMode(null)}
+                  onClick={() => {
+                    setMode(null)
+                    stopSpeechRecognition()
+                    clearTranscript()
+                  }}
                   className="px-6 py-3 rounded-full border border-slate-600 text-slate-300 hover:bg-slate-700/50 transition-all"
                 >
                   取消
@@ -403,7 +530,7 @@ function App() {
               ].map((cloud) => (
                 <button
                   key={cloud.name}
-                  onClick={() => processAudio(new Blob(), `${cloud.name}文件`)}
+                  onClick={() => processAudio(new Blob([]), `${cloud.name}文件`)}
                   className={`p-6 bg-slate-900/50 border border-slate-600 rounded-xl ${cloud.color} hover:bg-slate-700/50 transition-all`}
                 >
                   <span className="text-4xl block mb-2">{cloud.icon}</span>
@@ -427,7 +554,7 @@ function App() {
               <div>
                 <h3 className="font-semibold text-white">{currentResult.fileName}</h3>
                 <p className="text-sm text-slate-400">
-                  {currentResult.timestamp.toLocaleString('zh-CN')}
+                  {currentResult.timestamp.toLocaleString('zh-CN')} · {currentResult.duration}秒
                 </p>
               </div>
               <button
